@@ -1,0 +1,1058 @@
+#!/usr/bin/env node
+'use strict';
+/* crew: mevvCrew CLI. Exit codes (coordinator convention): 0 ok, 1 refused (4xx), 2 error (unreachable, 5xx, usage).
+ * Node built-ins only. The token comes from CREW_TOKEN, MEVVCREW_TOKEN or Keychain mevvcrew/<CREW_AGENT>; never printed. */
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { resolveConfig, request, UnreachableError } = require(path.join(__dirname, '..', 'client', 'crew-client.cjs'));
+const toolMatch = require(path.join(__dirname, '..', 'client', 'tool-match.cjs'));
+// Permission questions only from a Crew project's folder: client/project-gate.cjs.
+const projectGate = require(path.join(__dirname, '..', 'client', 'project-gate.cjs'));
+
+const BOOLEAN_FLAGS = new Set(['json', 'json-stdin', 'mine', 'all', 'done', 'claim', 'release', 'wait', 'fallback', 'upsert', 'remove', 'short', 'no-preview', 'restore']);
+// Flags that may repeat: each value is kept, in order (crew approval request --attach a --attach b).
+const LIST_FLAGS = new Set(['attach']);
+const USAGE = `usage: crew <command>
+  whoami | ping
+  task list [--status s|--all] [--mine|--owner o] [--tag t] [--project p] [--q text] [--offset n] | task get <id> | task claim <id>
+  task create <id> --title t [--next-step s] [--claim] [--status s] [--project p] [--owner agent|user:name] [--label l]
+              [--description-file f|-] [--handoff-file f] [--done-at iso] [--upsert]
+  task update <id> [--status s] [--next-step s] [--handoff-file f] [--note n] [--release] [--owner o] [--project p]
+              [--label l] [--description-file f] [--done-at iso] [--superseded-by id]
+  task link <id> (--to <task> [--kind relates|blocks|part_of|superseded_by] | --item <project/KEY>) [--remove]
+  team | projects
+  roadmap list [--project p] [--status s] [--epic e] [--owner o] | roadmap get <project/KEY>
+  roadmap update <project/KEY> --note n [--status planned|in_progress|done|evaluate] [--progress 0-100] [--done-reason r]
+  roadmap link <project/KEY> <task-id> [--remove] | roadmap report <project> [--kind daily|weekly|custom] [--from d] [--to d]
+  roadmap add <project> --epic E --key K --title T [--size S|M|L|XL] [--status planned] [--description-file f|-]
+              [--depends-on K1,K2] [--priority P0-P3] [--quarter 2027-Q1]   (priority and quarter: a Pano admin or the coordinator)
+  roadmap add-epic <project> --code E --title T [--description-file f|-]   (a Pano admin, the coordinator or an agent with roadmap write)
+  resume <id>
+  send --to <agent|role:x|user> --subject s [--task id] (--body b | --body-file f|-)
+  inbox [--all|--done|--status open|done|all|read|unread] [--q text] [--offset n] | ack <id> [--done|--restore]   (--all: unread and read)
+  approval request --title t (--body b | --body-file f|-) [--attach file]... [--poster img] [--action a] [--scope s] [--kind k] [--ref r] [--task id]
+              [--amount 12.50 --currency USD]   (a spend: the sha covers the amount, the Pano's spending limits pick who decides)
+  approval request --json-stdin [--attach file]...   (files shown inline on the phone; never put local paths in the text)
+  approval attach <file>... [--poster img] [--role thumbnail]   (prints file ids for approval_request attachments)
+  approval status [--ids 1,2] [--refs a,b] [--since iso] [--mine] | approval files <id>
+  approve request --title t (--body b | --body-file f|- | --diff-file f|-) [--kind decision] [--source project] [--ref r] [--action a] [--task id]
+              [--amount 12.50 --currency USD] [--tests passed=n,failed=n,skipped=n] [--tests-url u] [--change-url u]   (a diff and its test run show on the phone)
+  approve wait <id> [--timeout s]   (exit 0 approved, 1 rejected or superseded, 3 still pending at timeout)
+  decisions [query]
+  lease acquire <machine> <resource> --label l [--ttl s] [--wait]
+  lease release <id>
+  lease run <machine> <resource> --label l [--ttl s] [--wait] [--fallback] -- <cmd...>
+  run start <name> --machine m [--task id] | run finish <id> --result success|failure|cancelled [--exit-code n] [--summary s]
+  run event <id> --label l [--kind step|tool|note|output|error] [--status ok|error|skipped|running] [--detail d] [--duration-ms n]
+  run replay <id>
+  activity [--agent a] [--user u] [--task id] [--types call,task,...] [--hours 24] [--limit 50]
+  chat channels | chat read <id> [--since n] | chat post <id> --body b | chat dm <to> --body b
+  chat wait [--since n] [--channels 1,2] [--timeout s]
+  notify status   (coordinator: which notification channels are on, links, last deliveries, setup checklists; never a key)
+  hook permission [--timeout s]   (Claude Code PermissionRequest/PreToolUse hook: asks Crew, answer comes from the phone)
+  hook print-config               (the settings.json snippet for that hook)
+  guard [--hold s]                  (Claude Code PreToolUse hook: reads the hook JSON on stdin, holds risky calls for approval)
+  guard --tool name [--input-json j] [--hold s]   (exit 0 allow, 1 deny, 3 still pending)
+  youtube list | youtube token --approval <id> [--connection <id>]   (token JSON only to a pipe; exit 3 deferred)
+  youtube report --approval <id> (--video <id> --calls videos.insert=1,captions.insert=2 | --error uploadLimitExceeded [--retry-at iso] [--connection <id>])
+              [--short] [--publish-at iso] [--title t] [--thumbnail img]   (Crew then asks "Yayına al" as an approval)
+  youtube uploaded --approval <id> --video <id> [--connection <id>] [--short] [--publish-at iso] [--title t] [--thumbnail img] [--attach f]...
+              (a video uploaded private with other credentials: Crew asks "Yayına al"; approve = public or scheduled)
+  x accounts   (the Pano's X accounts: id, handle, status, tier, post limit)
+  x post --title t (--body b | --body-file f|-) [--account id] [--kind tweet|thread|article] [--ref r]
+              (asks the approval; --account is needed when the Pano has more than one X account; ---8<--- lines make a thread;
+               --kind article publishes an X Article: the title and body as approved, Premium+ needed)
+  x status [--ids 1,2] [--refs a,b] [--status s]
+  (any command: --json prints the raw response)`;
+
+class Usage extends Error {}
+class Exit extends Error { constructor(code) { super('exit ' + code); this.code = code; } }
+
+function parseArgs(argv) {
+  const pos = [];
+  const flags = {};
+  let rest = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { rest = argv.slice(i + 1); break; }
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      if (BOOLEAN_FLAGS.has(k)) flags[k] = true;
+      else {
+        if (i + 1 >= argv.length) throw new Usage(`--${k} needs a value`);
+        if (LIST_FLAGS.has(k)) (flags[k] = flags[k] || []).push(argv[++i]);
+        else flags[k] = argv[++i];
+      }
+    } else pos.push(a);
+  }
+  return { pos, flags, rest };
+}
+
+// Stdin can be read once; every caller gets the same text (chat post/dm checked the body and then sent an empty one).
+let stdinText = null;
+const readStdin = () => (stdinText === null ? (stdinText = fs.readFileSync(0, 'utf8')) : stdinText);
+const readFileOrStdin = (f) => (f === '-' ? readStdin() : fs.readFileSync(f, 'utf8'));
+const qs = (o) => {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== null && v !== false) p.set(k, v === true ? '1' : String(v));
+  const s = p.toString();
+  return s ? '?' + s : '';
+};
+const int = (v, name) => {
+  if (v === undefined) return undefined;
+  if (!/^-?\d+$/.test(String(v))) throw new Usage(`--${name} must be a number`);
+  return Number(v);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const say = (s) => process.stdout.write(s + '\n');
+const warn = (s) => process.stderr.write(s + '\n');
+
+/* Approval files (lib/approval-files.js on the server): the bytes go up in 4 MB chunks, resumable at the offset the
+ * server has. A video becomes a 720p H.264 MP4 preview with a poster here, with ffmpeg, when it is not one already:
+ * the server never transcodes. Without ffmpeg an MP4 or WebM goes as it is and the server checks it. */
+const sha256Of = (file) => new Promise((resolve, reject) => {
+  const h = require('node:crypto').createHash('sha256');
+  fs.createReadStream(file).on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex'))).on('error', reject);
+});
+const VIDEO_EXTS = ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi'];
+const MAX_PREVIEW_BYTES = 280 * 1024 * 1024;
+function hasTool(name) {
+  const r = require('node:child_process').spawnSync(name, ['-version'], { stdio: 'ignore' });
+  return r.status === 0;
+}
+function probe(file) {
+  const r = require('node:child_process').spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height:format=duration', '-of', 'json', file], { encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  try {
+    const j = JSON.parse(r.stdout);
+    const v = (j.streams || [])[0] || {};
+    return { codec: v.codec_name || null, width: Number(v.width) || 0, height: Number(v.height) || 0, duration: Number((j.format || {}).duration) || 0 };
+  } catch { return null; }
+}
+// -> {file, poster, tmp}: the file to upload (the original when it already fits), a poster JPEG, the temp folder.
+function videoPreview(file, flags) {
+  const ext = path.extname(file).slice(1).toLowerCase();
+  const out = { file, poster: null, tmp: null, name: path.basename(file) };
+  if (!hasTool('ffmpeg') || !hasTool('ffprobe')) {
+    if (!['mp4', 'm4v', 'webm'].includes(ext)) throw new Usage(`${path.basename(file)}: install ffmpeg to make a 720p H.264 preview, or attach an MP4`);
+    warn('crew: ffmpeg not found, the video goes as it is (the server wants H.264 MP4 up to 1280x720)');
+    return out;
+  }
+  const p = probe(file) || { codec: null, width: 0, height: 0, duration: 0 };
+  out.tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'crew-preview-'));
+  const long = Math.max(p.width, p.height);
+  const short = Math.min(p.width, p.height);
+  const fits = ext === 'mp4' && p.codec === 'h264' && long > 0 && long <= 1280 && short <= 720 && fs.statSync(file).size <= MAX_PREVIEW_BYTES;
+  const run = (args) => {
+    const r = require('node:child_process').spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', ...args], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+    if (r.status !== 0) throw new Usage(`ffmpeg failed: ${(r.stderr || '').trim().split('\n').pop()}`);
+  };
+  const box = "scale=w='if(gte(iw,ih),min(1280,iw),min(720,iw))':h='if(gte(iw,ih),min(720,ih),min(1280,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2";
+  if (!fits && !flags['no-preview']) {
+    const kbps = p.duration > 0 ? Math.max(400, Math.min(3000, Math.floor((MAX_PREVIEW_BYTES * 8 / 1000 - 96 * p.duration) / p.duration))) : 2500;
+    const dst = path.join(out.tmp, path.basename(file, path.extname(file)) + '.mp4');
+    warn(`crew: making a 720p H.264 preview of ${path.basename(file)}`);
+    run(['-i', file, '-map', '0:v:0', '-map', '0:a:0?', '-vf', box, '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-pix_fmt', 'yuv420p',
+      '-crf', '26', '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`, '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-movflags', '+faststart', dst]);
+    out.file = dst;
+    out.name = path.basename(dst);
+  }
+  if (!flags.poster) {
+    const at = p.duration > 0 ? Math.min(1, p.duration / 10) : 0;
+    const jpg = path.join(out.tmp, 'poster.jpg');
+    try { run(['-ss', String(at), '-i', out.file, '-frames:v', '1', '-vf', box, '-q:v', '4', jpg]); out.poster = jpg; } catch { out.poster = null; }
+  }
+  return out;
+}
+
+async function uploadFile(cfg, flags, file, { name, role, posterOf } = {}) {
+  const st = fs.statSync(file);
+  const sha256 = await sha256Of(file);
+  const begin = { name: name || path.basename(file), size: st.size, sha256 };
+  if (role) begin.role = role;
+  if (posterOf) begin.poster_of = posterOf;
+  let f = (await call(cfg, flags, 'POST', '/api/approval-files', begin)).file;
+  const chunk = f.chunk_bytes || 4 * 1024 * 1024;
+  const fd = fs.openSync(file, 'r');
+  const tty = process.stderr.isTTY && st.size > chunk;
+  try {
+    let tries = 0;
+    while (f.status === 'uploading') {
+      const off = f.received;
+      const len = Math.min(chunk, st.size - off);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, off);
+      let r;
+      try { r = await request(cfg, 'PUT', `/api/approval-files/${f.id}?offset=${off}`, buf, { timeoutMs: 120000 }); } catch (err) { if (!(err instanceof UnreachableError)) throw err; r = { status: 0 }; }
+      if (r.status === 200 && r.body && r.body.file) { f = r.body.file; tries = 0; }
+      else if (r.status === 409 && r.body && r.body.error === 'offset_mismatch') f = { ...f, received: Number(r.body.received) || 0 };
+      else if ((r.status === 0 || r.status >= 500 || r.status === 429) && ++tries <= 4) await sleep(1000 * 2 ** tries);
+      else { warn(`${(r.body && r.body.error) || 'http_' + r.status}: ${path.basename(file)}`); throw new Exit(r.status >= 500 || r.status === 0 ? 2 : 1); }
+      if (tty) process.stderr.write(`\r${path.basename(file)} ${Math.floor((f.received / st.size) * 100)}%`);
+    }
+    if (tty) process.stderr.write('\n');
+  } finally { fs.closeSync(fd); }
+  if (f.status !== 'ready') { warn(`crew: ${path.basename(file)} was refused (${f.status})`); throw new Exit(1); }
+  return f;
+}
+
+// Every --attach file (and --poster for the first video), uploaded; -> the ids for approval_request attachments.
+async function attachAll(cfg, flags, files, { role } = {}) {
+  const ids = [];
+  let posterUsed = false;
+  for (const file of files || []) {
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Usage(`no such file: ${file}`);
+    const ext = path.extname(file).slice(1).toLowerCase();
+    if (VIDEO_EXTS.includes(ext)) {
+      const v = videoPreview(file, flags);
+      try {
+        const f = await uploadFile(cfg, flags, v.file, { name: v.name });
+        ids.push(f.id);
+        const poster = !posterUsed && flags.poster ? flags.poster : v.poster;
+        if (poster) { await uploadFile(cfg, flags, poster, { name: path.basename(v.name, path.extname(v.name)) + '-poster.jpg', role: 'poster', posterOf: f.id }); posterUsed = posterUsed || !!flags.poster; }
+      } finally { if (v.tmp) fs.rmSync(v.tmp, { recursive: true, force: true }); }
+    } else {
+      ids.push((await uploadFile(cfg, flags, file, { role })).id);
+    }
+  }
+  return ids;
+}
+// CORE-16: --amount 12.50 --currency USD, both or neither; the server checks the decimals against the currency.
+function withAmount(body, flags) {
+  if (flags.amount === undefined && flags.currency === undefined) return body;
+  if (flags.amount === undefined || flags.currency === undefined) throw new Usage('--amount and --currency go together (--amount 12.50 --currency USD)');
+  if (!/^\d{1,15}(\.\d{1,4})?$/.test(flags.amount)) throw new Usage('--amount is a decimal with a point: 12.50');
+  if (!/^[A-Za-z]{3}$/.test(flags.currency)) throw new Usage('--currency is an ISO 4217 code: USD, EUR, TRY');
+  body.amount = flags.amount;
+  body.currency = flags.currency.toUpperCase();
+  return body;
+}
+// " amount=12.50 USD needs=admin" on an approval line.
+const amountText = (a) => (a && a.amount ? ` amount=${a.amount} ${a.currency}${a.needs ? ' needs=' + a.needs : ''}` : '');
+const showWarnings = (b) => { for (const w of ((b && b.approval && b.approval.warnings) || [])) warn(`crew: warning ${w.code}: ${w.message || ''} (${(w.fields || []).join(', ')})`); };
+
+function needToken(cfg) {
+  if (!cfg.token) {
+    warn('crew: no token. Set CREW_TOKEN, or CREW_AGENT=<name> with a Keychain item: security add-generic-password -s mevvcrew -a <name> -w');
+    throw new Exit(2);
+  }
+}
+
+// One API call with the exit-code convention. Returns the body on 2xx.
+async function call(cfg, flags, method, p, body, { quiet4xx = false, timeoutMs } = {}) {
+  let r;
+  try {
+    r = await request(cfg, method, p, body, timeoutMs ? { timeoutMs } : undefined);
+  } catch (err) {
+    if (err instanceof UnreachableError) { warn('crew: ' + err.message); throw new Exit(2); }
+    throw err;
+  }
+  if (r.status >= 200 && r.status < 300) return r.body;
+  const b = r.body || {};
+  if (flags.json) say(JSON.stringify(b));
+  if (r.status >= 500 || r.status === 0) { warn(`crew: server error ${r.status}`); throw new Exit(2); }
+  if (!quiet4xx) warn(`${b.error || 'http_' + r.status}: ${describe(b)}`);
+  const e = new Exit(1); e.body = b; e.status = r.status; throw e;
+}
+
+function describe(b) {
+  if (b.message) return b.message;
+  if (b.owner) return `owner ${b.owner}`;
+  if (b.holder) return `held by ${b.holder}${b.label ? ' (' + b.label + ')' : ''}${b.expires_at ? ' until ' + b.expires_at : ''}`;
+  if (b.reservation) return `reserved: ${b.reservation.label || ''}`;
+  if (b.issues) return 'bad fields: ' + b.issues.map((i) => i.path).join(', ');
+  if (b.fields) return `fields ${b.fields.join(', ')} hit ${b.rules.join(', ')}`;
+  if (b.field) return 'field ' + b.field;
+  return '';
+}
+
+// Short text by default; an unexpected body shape falls back to its JSON instead of crashing.
+function out(flags, body, text) {
+  if (flags.json) return say(JSON.stringify(body));
+  let line;
+  try { line = text(body); } catch { line = JSON.stringify(body); }
+  return say(line);
+}
+const taskLine = (t) => `${t.id}  ${t.status}  ${t.owner || (t.owner_user ? 'user:' + t.owner_user : '-')}  ${t.next_step || ''}`.trimEnd();
+const itemLine = (i) => `${i.project}/${i.key}  ${i.status}  ${i.size}  ${Math.round((i.progress || 0) * 100)}%  ${i.title}`;
+// Optional task fields shared by create and update (ledger 18.11 gaps).
+function taskFields(flags, body) {
+  for (const [flag, key] of [['status', 'status'], ['project', 'project'], ['owner', 'owner'], ['label', 'label'], ['done-at', 'done_at'], ['superseded-by', 'superseded_by']]) {
+    if (flags[flag] !== undefined) body[key] = flags[flag] === '' ? null : flags[flag];
+  }
+  if (flags['description-file']) body.description = readFileOrStdin(flags['description-file']);
+  if (flags['handoff-file']) body.handoff_note = readFileOrStdin(flags['handoff-file']);
+  return body;
+}
+
+async function acquire(cfg, flags, body) {
+  const poll = Number(process.env.CREW_POLL_MS) || 30000;
+  for (;;) {
+    try {
+      return await call(cfg, flags, 'POST', '/api/leases', body, { quiet4xx: !!flags.wait });
+    } catch (e) {
+      if (flags.wait && e instanceof Exit && e.code === 1 && e.body && ['busy', 'reserved'].includes(e.body.error)) {
+        warn(`crew: ${e.body.error} (${describe(e.body)}), waiting`);
+        await sleep(poll);
+        continue;
+      }
+      if (flags.wait && e instanceof Exit && e.code === 1 && e.body) warn(`${e.body.error}: ${describe(e.body)}`);
+      throw e;
+    }
+  }
+}
+
+function runChild(cmd) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit' });
+    const forward = (sig) => () => { try { child.kill(sig); } catch { /* gone */ } };
+    const onInt = forward('SIGINT');
+    const onTerm = forward('SIGTERM');
+    process.on('SIGINT', onInt);
+    process.on('SIGTERM', onTerm);
+    child.on('error', (err) => { warn(`crew: cannot start ${cmd[0]}: ${err.code || err.message}`); resolve(127); });
+    child.on('close', (code, signal) => {
+      process.off('SIGINT', onInt);
+      process.off('SIGTERM', onTerm);
+      const os = require('node:os');
+      resolve(code !== null ? code : 128 + (os.constants.signals[signal] || 1));
+    });
+  });
+}
+
+async function leaseRun(cfg, flags, pos, rest) {
+  const [machine, resource] = pos;
+  if (!machine || !resource || !flags.label || !rest || !rest.length) throw new Usage('lease run <machine> <resource> --label l -- <cmd...>');
+  const ttl = int(flags.ttl, 'ttl');
+  const body = { machine, resource, label: flags.label };
+  if (ttl !== undefined) body.ttl_s = ttl;
+  let lease = null;
+  try {
+    if (!cfg.token) {
+      if (!flags.fallback) needToken(cfg);
+      throw new UnreachableError('no token');
+    }
+    lease = (await acquire(cfg, flags, body)).lease;
+  } catch (e) {
+    const down = e instanceof UnreachableError || (e instanceof Exit && e.code === 2);
+    if (!(flags.fallback && down)) throw e;
+    warn('crew: mevvCrew unreachable, running without a lease');
+    return runChild(rest);
+  }
+  const every = Number(process.env.CREW_RENEW_MS) || Math.max(5000, Math.floor(((ttl || 900) * 1000) / 3));
+  let lostSaid = false;
+  const timer = setInterval(async () => {
+    try {
+      const r = await request(cfg, 'POST', '/api/heartbeat', { lease_ids: [lease.id] });
+      if (r.body && Array.isArray(r.body.lost) && r.body.lost.includes(lease.id) && !lostSaid) {
+        lostSaid = true;
+        warn(`crew: lease ${lease.id} lost`);
+      }
+    } catch { /* server down: the child keeps running, mevvCrew never kills it */ }
+  }, every);
+  try {
+    return await runChild(rest);
+  } finally {
+    clearInterval(timer);
+    try { await request(cfg, 'POST', `/api/leases/${lease.id}/release`, {}); } catch { warn(`crew: could not release lease ${lease.id}`); }
+  }
+}
+
+/* NOTIF-10: a local Claude Code session asks for a tool permission through Crew; the answer comes from the phone
+ * (push, Telegram, WhatsApp, Slack or Teams buttons, or the panel). Registered as a PermissionRequest hook (see
+ * `crew hook print-config`). It never blocks the session: no token, an error, a refused request or no answer before
+ * --timeout (default 90 s) prints nothing, so Claude Code asks on the computer as usual, and a pending request is
+ * taken back. Secrets in the tool input are masked before anything leaves the computer. */
+const SECRET_RE = /(?:ghp_|gho_|github_pat_|glpat-|xox[abpr]-|sk-[A-Za-z0-9]|AKIA|AIza)[A-Za-z0-9_\-]{6,}|[A-Za-z0-9+/_\-]{32,}|((?:token|secret|password|passwd|pass|key|auth)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi;
+const mask = (t) => String(t).replace(SECRET_RE, (m, k) => (k ? k + '***' : '***'));
+function permissionAsk(input) {
+  const tool = String(input.tool_name || 'tool').slice(0, 60);
+  const ti = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
+  const what = ti.command !== undefined ? String(ti.command) : ti.file_path !== undefined ? String(ti.file_path) : ti.url !== undefined ? String(ti.url) : JSON.stringify(ti);
+  const detail = ti.command !== undefined ? String(ti.command)
+    : ti.file_path !== undefined ? [String(ti.file_path), ti.new_string !== undefined ? String(ti.new_string) : ti.content !== undefined ? String(ti.content) : ''].filter(Boolean).join('\n\n')
+    : JSON.stringify(ti, null, 2);
+  const dir = path.basename(String(input.cwd || '')) || '-';
+  const session = String(input.session_id || '').slice(0, 8);
+  const ref = 'perm:' + require('node:crypto').createHash('sha256').update(`${input.session_id}|${tool}|${JSON.stringify(ti)}`).digest('hex').slice(0, 24);
+  return {
+    subject: `Araç izni: ${tool}`.slice(0, 200), action: mask(what).replace(/\s+/g, ' ').slice(0, 300) || tool, scope: dir.slice(0, 200),
+    preview_title: `${tool} · ${dir}`.slice(0, 300), preview_body: mask(detail).slice(0, 1200),
+    external_ref: ref, meta: { kind: 'tool_permission', tool, session, source: 'claude-code' },
+  };
+}
+function permissionAnswer(event, decision, message) {
+  if (event === 'PreToolUse') {
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, ...(message ? { permissionDecisionReason: message } : {}) } };
+  }
+  return { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: decision === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: message || 'Denied from mevvCrew.' } } };
+}
+function cliLib(name) {
+  const vendored = path.join(__dirname, '..', '..', 'lib', name);
+  return require(fs.existsSync(vendored) ? vendored : path.join(__dirname, '..', 'packages', 'crew-cli', 'lib', name));
+}
+async function hookCommand(cfg, flags, sub, { stdin = null } = {}) {
+  if (sub === 'print-config') {
+    const self = path.resolve(process.argv[1] || __filename);
+    say(JSON.stringify({ hooks: { PermissionRequest: [{ matcher: '*', hooks: [{ type: 'command', command: `${self} hook permission --timeout 90`, timeout: 120 }] }] } }, null, 2));
+    return 0;
+  }
+  if (sub !== 'permission') throw new Usage('hook permission [--timeout s] | hook print-config');
+  let input;
+  try { input = JSON.parse((stdin !== null ? stdin : readStdin()) || '{}'); } catch { return 0; }
+  const event = input.hook_event_name === 'PreToolUse' ? 'PreToolUse' : 'PermissionRequest';
+  if (!cfg.token) { warn('crew hook: no token, asking on the computer'); return 0; }
+  // A folder of no Crew project: nothing leaves this computer, the CLI asks on its own screen.
+  if (!projectGate.open(cfg.url, input.cwd || process.cwd())) return 0;
+  const timeoutS = Math.max(5, Math.min(600, Number(flags.timeout) || 90));
+  const poll = Number(process.env.CREW_POLL_MS) || 2000;
+  // ADE-11: when crew e2e is on with paired viewers and ADE-11 is active on the server, omit plaintext preview_body
+  // and seal the full command, diff or plan into E2EE envelope perm.<approvalId>; else keep NOTIF-10 masked preview.
+  let prep = null;
+  let e2eState = null;
+  let e2eCtx = null;
+  let e2eSend = null;
+  let structured = null;
+  const e2eApi = (method, p, json) => request(cfg, method, p, json, { timeoutMs: 15000 }).catch(() => null);
+  try {
+    const stateLib = cliLib('state.cjs');
+    const home = process.env.HOME || require('node:os').homedir();
+    const st = stateLib.listPanos(home).find((p) => p && p.connected && p.url && p.url.replace(/\/+$/, '') === cfg.url) || stateLib.load(home);
+    if (st && st.connected && st.e2e === true && st.device_id && (!st.url || st.url.replace(/\/+$/, '') === cfg.url)) {
+      e2eSend = cliLib('e2e-send.cjs');
+      structured = cliLib('structured.cjs');
+      e2eCtx = cliLib('connect.cjs').createContext({ env: process.env, home });
+      prep = await e2eSend.preparePermission(e2eCtx, st, { api: e2eApi });
+      if (prep) e2eState = st;
+    }
+  } catch { prep = null; }
+  const askBody = prep
+    ? (() => {
+        const b = structured.ask('claude-code', input);
+        b.meta = { ...b.meta, ade11: true };
+        return b;
+      })()
+    : permissionAsk(input);
+  let id;
+  try {
+    const r = await request(cfg, 'POST', '/api/approvals', askBody, { timeoutMs: 15000 });
+    if (r.status < 200 || r.status >= 300 || !r.body || !r.body.approval) { warn(`crew hook: request refused (${(r.body && r.body.error) || r.status}), asking on the computer`); return 0; }
+    id = r.body.approval.id;
+  } catch (e) { warn('crew hook: ' + e.message + ', asking on the computer'); return 0; }
+  if (prep) {
+    try { await e2eSend.sealPermission(e2eCtx, e2eState, prep, id, structured.permissionEnvelope('claude-code', input), { api: e2eApi }); } catch { /* never blocks approval */ }
+  }
+  const until = Date.now() + timeoutS * 1000;
+  for (;;) {
+    try {
+      const r = await request(cfg, 'GET', '/api/approvals' + qs({ ids: String(id) }), null, { timeoutMs: 15000 });
+      const a = r.status === 200 && r.body && (r.body.approvals || []).find((x) => x.id === id);
+      if (a && a.status === 'approved') { say(JSON.stringify(permissionAnswer(event, 'allow'))); return 0; }
+      if (a && a.status === 'rejected') { say(JSON.stringify(permissionAnswer(event, 'deny', a.decision_note ? `Denied from mevvCrew: ${a.decision_note}` : 'Denied from mevvCrew.'))); return 0; }
+      if (a && a.status !== 'pending') return 0;
+    } catch { /* a network blip: keep waiting until the deadline */ }
+    if (Date.now() + poll > until) break;
+    await sleep(poll);
+  }
+  try { await request(cfg, 'POST', `/api/approvals/${id}/withdraw`, {}, { timeoutMs: 10000 }); } catch { /* it stays pending; harmless */ }
+  if (event === 'PreToolUse') say(JSON.stringify(permissionAnswer(event, 'ask', 'No answer from mevvCrew in time.')));
+  return 0;
+}
+
+/* crew guard (CORE-08, CORE-11): asks Crew before a risky tool call. As a Claude Code PreToolUse hook it reads
+ * {tool_name, tool_input} on stdin and prints a "deny" decision with the reason, or nothing (the call goes on under
+ * the CLI's own permissions: guard never grants anything). The Pano's policy is cached for 5 minutes (never the
+ * token); a call no rule holds needs no request. Without a token or with Crew unreachable, the built-in outward rule
+ * still holds: such a call is denied, everything else goes on. */
+const GUARD_TTL_MS = 5 * 60 * 1000;
+function guardCachePath(cfg) {
+  const key = require('node:crypto').createHash('sha256').update(cfg.url + '\n' + (cfg.token || '')).digest('hex').slice(0, 16);
+  return path.join(process.env.CREW_CACHE_DIR || path.join(require('node:os').homedir(), '.cache', 'mevvcrew'), `tool-policy-${key}.json`);
+}
+async function guardPolicy(cfg) {
+  const file = guardCachePath(cfg);
+  try {
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Date.now() - c.at < GUARD_TTL_MS && c.policy) return c.policy;
+  } catch { /* no cache */ }
+  const r = await request(cfg, 'GET', '/api/tool-policy', null, { timeoutMs: 5000 });
+  if (r.status !== 200 || !r.body || !r.body.policy) throw new UnreachableError('policy ' + r.status);
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ at: Date.now(), policy: r.body.policy }), { mode: 0o600 }); } catch { /* read again next time */ }
+  return r.body.policy;
+}
+async function guard(cfg, flags) {
+  const hook = !flags.tool;
+  let tool = flags.tool;
+  let input = {};
+  let hookCwd = null;
+  if (hook) {
+    let ev;
+    try { ev = JSON.parse(readStdin() || '{}'); } catch { throw new Usage('guard: stdin is not hook JSON'); }
+    tool = ev.tool_name;
+    input = ev.tool_input && typeof ev.tool_input === 'object' ? ev.tool_input : {};
+    hookCwd = typeof ev.cwd === 'string' ? ev.cwd : null;
+  } else if (flags['input-json']) {
+    try { input = JSON.parse(flags['input-json']); } catch { throw new Usage('--input-json is not JSON'); }
+  }
+  if (typeof tool !== 'string' || !tool) throw new Usage('guard: no tool name');
+  const finish = (decision, reason) => {
+    if (hook) {
+      if (decision !== 'allow') say(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
+      return 0;
+    }
+    if (decision !== 'allow') warn('crew guard: ' + reason);
+    return decision === 'allow' ? 0 : decision === 'pending' ? 3 : 1;
+  };
+  let local;
+  // A folder of no Crew project: Crew is never asked. As a hook, no decision (the CLI asks on its own screen); as a
+  // command, the same local default as when Crew is unreachable.
+  if (!projectGate.open(cfg.url, (hook && hookCwd) || process.cwd())) {
+    if (hook) return 0;
+    local = toolMatch.decide({ rules: [], outward_default: true }, tool, input);
+    return local.mode === 'allow' ? finish('allow') : finish('deny', `Bu klasör bir Crew projesine bağlı değil. Dışarıya etkili çağrı Crew'e sorulmadan durduruldu (${local.rule}).`);
+  }
+  try {
+    if (!cfg.token) throw new UnreachableError('no token');
+    local = toolMatch.decide(await guardPolicy(cfg), tool, input);
+  } catch (e) {
+    if (!(e instanceof UnreachableError)) throw e;
+    local = toolMatch.decide({ rules: [], outward_default: true }, tool, input);
+    if (local.mode === 'allow') return finish('allow');
+    return finish('deny', `Crew'e ulaşılamadı. Dışarıya etkili çağrı durduruldu (${local.rule}).`);
+  }
+  if (local.mode === 'allow') return finish('allow');
+  const body = { tool, input };
+  if (process.env.CREW_TASK) body.task_id = process.env.CREW_TASK;
+  const ask = async () => {
+    const r = await request(cfg, 'POST', '/api/tool-gate', body, { timeoutMs: 10000 });
+    if (r.status !== 200) throw new UnreachableError('gate ' + r.status + (r.body && r.body.error ? ' ' + r.body.error : ''));
+    return r.body;
+  };
+  const hold = int(flags.hold, 'hold');
+  const until = Date.now() + (hold === undefined ? 50 : Math.max(0, hold)) * 1000;
+  const poll = Number(process.env.CREW_GUARD_POLL_MS) || 3000;
+  // While it waits, the same marker as `approve wait`: the coordinator's bridge then sends no "decided" message.
+  let marker = null;
+  try {
+    let g = await ask();
+    if (g.decision === 'pending' && until > Date.now() + poll) {
+      const dir = path.join(process.env.CREW_CACHE_DIR || path.join(require('node:os').homedir(), '.cache', 'mevvcrew'), 'waiting');
+      try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, `${g.approval_id}.pid`), String(process.pid)); marker = path.join(dir, `${g.approval_id}.pid`); } catch { /* a message then */ }
+    }
+    for (;;) {
+      if (g.decision === 'allow') return finish('allow');
+      if (g.decision === 'deny') {
+        const why = g.reason === 'rejected' ? `Crew onayı reddedildi (#${g.approval_id})${g.note ? ': ' + g.note : ''}.`
+          : g.reason === 'outward_off' ? 'Bu panoda dışarıya etkili işlemler kapalı.' : `Crew kuralı engelledi: ${g.rule}.`;
+        return finish('deny', why);
+      }
+      if (Date.now() + poll > until) {
+        return finish('pending', `Crew onayı bekliyor (#${g.approval_id}). Onaylanınca aynı çağrıyı yeniden yap. Bekleme: crew approve wait ${g.approval_id}`);
+      }
+      await sleep(poll);
+      const r = await request(cfg, 'GET', '/api/approvals' + qs({ ids: String(g.approval_id) }), null, { timeoutMs: 10000 });
+      const a = r.status === 200 && r.body ? (r.body.approvals || []).find((x) => x.id === g.approval_id) : null;
+      if (a && a.status !== 'pending') g = await ask();
+    }
+  } catch (e) {
+    if (!(e instanceof UnreachableError)) throw e;
+    return finish('deny', `Crew'e ulaşılamadı. Çağrı durduruldu (${local.rule}).`);
+  } finally {
+    if (marker) try { fs.unlinkSync(marker); } catch { /* gone */ }
+  }
+}
+
+async function main(argv) {
+  const { pos, flags, rest } = parseArgs(argv);
+  const cfg = resolveConfig(process.env);
+  const [cmd, sub, ...args] = pos;
+  if (!cmd) throw new Usage('no command');
+  if (cmd === 'guard') return guard(cfg, flags);
+
+  if (cmd === 'ping') {
+    try {
+      const r = await request(cfg, 'GET', '/health', null, { auth: false, timeoutMs: 5000 });
+      if (r.status === 200 && r.body && r.body.ok) { out(flags, r.body, (b) => `ok schema ${b.schema_version}`); return 0; }
+      warn(`crew: unhealthy (${r.status})`); return 2;
+    } catch (e) { warn('crew: ' + e.message); return 2; }
+  }
+  if (cmd === 'lease' && sub === 'run') return leaseRun(cfg, flags, args, rest);
+  if (cmd === 'hook') return hookCommand(cfg, flags, sub);
+  needToken(cfg);
+
+  if (cmd === 'whoami') {
+    out(flags, await call(cfg, flags, 'GET', '/api/whoami'), (b) =>
+      `${b.agent.name} (${b.agent.role}, ${b.agent.machine}, ${b.agent.profile})${b.is_coordinator ? ' coordinator' : ''}`);
+    return 0;
+  }
+  if (cmd === 'task') {
+    const id = args[0];
+    if (sub === 'list') {
+      const b = await call(cfg, flags, 'GET', '/api/tasks' + qs({
+        status: flags.all ? 'all' : flags.status, owner: flags.mine ? 'me' : flags.owner, tag: flags.tag, project: flags.project, q: flags.q, offset: flags.offset, limit: flags.limit,
+      }));
+      out(flags, b, (x) => (x.tasks.map(taskLine).join('\n') || '(no tasks)') + (x.next_offset ? `\n(more: --offset ${x.next_offset})` : ''));
+      return 0;
+    }
+    if (!id) throw new Usage(`task ${sub || ''} needs an id`);
+    if (sub === 'get') {
+      out(flags, await call(cfg, flags, 'GET', `/api/tasks/${encodeURIComponent(id)}`), (b) =>
+        [`${b.task.id}: ${b.task.title}`, `status ${b.task.status}, owner ${b.task.owner || '-'}, priority ${b.task.priority}`,
+          `next: ${b.task.next_step || '-'}`, ...b.events.slice(0, 10).map((e) => `  ${e.at} ${e.kind} ${e.actor}${e.note ? ' ' + e.note : ''}`)].join('\n'));
+      return 0;
+    }
+    if (sub === 'claim') { out(flags, await call(cfg, flags, 'POST', `/api/tasks/${encodeURIComponent(id)}/claim`, {}), (b) => taskLine(b.task)); return 0; }
+    if (sub === 'create') {
+      if (!flags.title) throw new Usage('task create <id> --title t');
+      const body = taskFields(flags, { id, title: flags.title });
+      if (flags['next-step'] !== undefined) body.next_step = flags['next-step'];
+      if (flags.claim) body.claim = true;
+      if (flags.upsert) body.upsert = true;
+      out(flags, await call(cfg, flags, 'POST', '/api/tasks', body), (b) => taskLine(b.task));
+      return 0;
+    }
+    if (sub === 'update') {
+      const body = taskFields(flags, {});
+      if (flags['next-step'] !== undefined) body.next_step = flags['next-step'];
+      if (flags.note) body.note = flags.note;
+      if (flags.release) body.release = true;
+      out(flags, await call(cfg, flags, 'PATCH', `/api/tasks/${encodeURIComponent(id)}`, body), (b) => taskLine(b.task));
+      return 0;
+    }
+    if (sub === 'link') {
+      if (!flags.to === !flags.item) throw new Usage('task link <id> (--to <task> | --item <project/KEY>)');
+      const body = flags.item ? { item: flags.item } : { to_task: flags.to, kind: flags.kind || 'relates' };
+      if (flags.remove) body.remove = true;
+      out(flags, await call(cfg, flags, 'POST', `/api/tasks/${encodeURIComponent(id)}/links`, body), (b) =>
+        (b.item ? `linked to ${b.item.project}/${b.item.key}` : [...b.links.out.map((l) => `${l.kind} ${l.task.id}`), ...b.links.in.map((l) => `(in) ${l.kind} ${l.task.id}`)].join('\n') || '(no links)'));
+      return 0;
+    }
+    throw new Usage('unknown task command');
+  }
+  if (cmd === 'team') {
+    out(flags, await call(cfg, flags, 'GET', '/api/team'), (b) => [
+      ...b.agents.map((a) => `agent ${a.name}  ${a.role}  ${a.machine}  ${a.client}${a.status_text ? '  ' + a.status_text : ''}`),
+      ...b.members.map((m) => `user:${m.username}  ${m.role}`)].join('\n'));
+    return 0;
+  }
+  if (cmd === 'projects') {
+    out(flags, await call(cfg, flags, 'GET', '/api/projects'), (b) => b.projects.map((p) => `${p.slug}  ${Math.round(p.progress.pct * 100)}%  ${p.title}`).join('\n') || '(no projects)');
+    return 0;
+  }
+  if (cmd === 'roadmap') {
+    const ref = args[0];
+    const path2 = (r) => { const i = String(r || '').indexOf('/'); if (i < 1) throw new Usage('item is <project>/<KEY>'); return `/api/roadmap/${encodeURIComponent(r.slice(0, i))}/${encodeURIComponent(r.slice(i + 1))}`; };
+    if (sub === 'list') {
+      const b = await call(cfg, flags, 'GET', '/api/roadmap' + qs({ project: flags.project, status: flags.status, epic: flags.epic, owner: flags.owner, offset: flags.offset, limit: flags.limit }));
+      out(flags, b, (x) => (x.items.map(itemLine).join('\n') || '(no items)') + (x.next_offset ? `\n(more: --offset ${x.next_offset})` : ''));
+      return 0;
+    }
+    if (sub === 'get') {
+      out(flags, await call(cfg, flags, 'GET', path2(ref)), (b) => [itemLine(b.item), b.item.description || '',
+        ...b.tasks.map((t) => '  task ' + taskLine(t)), ...b.who.filter((w) => w.agent).map((w) => `  who ${w.agent}@${w.machine} ${w.status_text || ''}`.trimEnd()),
+        ...b.events.slice(0, 8).map((e) => `  ${e.at} ${e.kind} ${e.actor}${e.note ? ' ' + e.note : ''}`)].filter(Boolean).join('\n'));
+      return 0;
+    }
+    if (sub === 'update') {
+      if (!flags.note) throw new Usage('roadmap update <project/KEY> --note n [--status s] [--progress n] [--done-reason r]');
+      const body = { note: flags.note };
+      if (flags.status) body.status = flags.status;
+      if (flags.progress !== undefined) body.progress_pct = int(flags.progress, 'progress');
+      if (flags['done-reason']) body.done_reason = flags['done-reason'];
+      out(flags, await call(cfg, flags, 'PATCH', path2(ref), body), (b) => itemLine(b.item));
+      return 0;
+    }
+    if (sub === 'link') {
+      if (!args[1]) throw new Usage('roadmap link <project/KEY> <task-id> [--remove]');
+      const body = { task_id: args[1] };
+      if (flags.remove) body.remove = true;
+      out(flags, await call(cfg, flags, 'POST', path2(ref) + '/tasks', body), (b) => `${b.item.project}/${b.item.key}: ${b.item.tasks_done}/${b.item.tasks_total} tasks done`);
+      return 0;
+    }
+    if (sub === 'report') {
+      if (!ref) throw new Usage('roadmap report <project> [--kind daily|weekly|custom] [--from d] [--to d]');
+      out(flags, await call(cfg, flags, 'GET', `/api/roadmap/${encodeURIComponent(ref)}/report` + qs({ kind: flags.kind || 'daily', from: flags.from, to: flags.to })), (b) => {
+        const r = b.report;
+        return [`${r.kind} ${r.period.start}..${r.period.end}  ${Math.round(r.pct_before * 100)}% -> ${Math.round(r.pct_after * 100)}%`,
+          ...r.done_items.map((i) => `  done ${i.key} ${i.title}`), ...(r.stuck || []).map((x) => `  stuck ${x.key} (${x.why})`),
+          ...(r.epics || []).map((e) => `  epic ${e.code} ${Math.round(e.pct * 100)}%`)].join('\n');
+      });
+      return 0;
+    }
+    if (sub === 'add') {
+      const use = 'roadmap add <project> --epic E --key K --title T [--size S] [--status s] [--description-file f|-] [--depends-on K1,K2] [--priority P] [--quarter q]';
+      if (!ref || !flags.epic || !flags.key || !flags.title) throw new Usage(use);
+      const body = { key: flags.key, title: flags.title, epic: flags.epic };
+      for (const [flag, key] of [['size', 'size'], ['status', 'status'], ['priority', 'priority'], ['quarter', 'target_quarter']]) if (flags[flag] !== undefined) body[key] = flags[flag];
+      if (flags['description-file']) body.description = readFileOrStdin(flags['description-file']).trim();
+      if (flags['depends-on']) body.depends_on = String(flags['depends-on']).split(',').map((k) => k.trim()).filter(Boolean);
+      out(flags, await call(cfg, flags, 'POST', `/api/roadmap/${encodeURIComponent(ref)}/items`, body), (b) => itemLine(b.item) + (b.item.epic ? `  (${b.item.epic})` : ''));
+      return 0;
+    }
+    if (sub === 'add-epic') {
+      if (!ref || !flags.code || !flags.title) throw new Usage('roadmap add-epic <project> --code E --title T [--description-file f|-]');
+      const body = { code: flags.code, title: flags.title };
+      if (flags['description-file']) body.description = readFileOrStdin(flags['description-file']).trim();
+      out(flags, await call(cfg, flags, 'POST', `/api/projects/${encodeURIComponent(ref)}/epics`, body), (b) => `${ref} epic ${b.epic.code} · ${b.epic.title}`);
+      return 0;
+    }
+    throw new Usage('unknown roadmap command');
+  }
+  if (cmd === 'resume') {
+    if (!sub) throw new Usage('resume <id>');
+    const b = await call(cfg, flags, 'GET', `/api/tasks/${encodeURIComponent(sub)}/resume`);
+    say(flags.json ? JSON.stringify(b) : JSON.stringify(b, null, 2));
+    return 0;
+  }
+  if (cmd === 'send') {
+    if (!flags.to || !flags.subject) throw new Usage('send --to x --subject s (--body b | --body-file f)');
+    const body = { to: flags.to, subject: flags.subject, body: flags['body-file'] ? readFileOrStdin(flags['body-file']) : (flags.body || '') };
+    if (flags.task) body.task_id = flags.task;
+    out(flags, await call(cfg, flags, 'POST', '/api/messages', body), (b) => `sent ${b.message.id} to ${b.message.to}`);
+    return 0;
+  }
+  if (cmd === 'inbox') {
+    // --done lists the messages marked done (they leave the inbox); --status names any box.
+    const status = flags.status !== undefined ? String(flags.status) : (flags.done ? 'done' : undefined);
+    out(flags, await call(cfg, flags, 'GET', '/api/inbox' + qs({ include_read: status ? undefined : flags.all, status, q: flags.q, offset: int(flags.offset, 'offset') })), (b) =>
+      (b.messages.map((m) => `${m.id} [${m.status}] ${m.from}: ${m.subject}${m.task_id ? ' (' + m.task_id + ')' : ''}`).join('\n') || '(empty)')
+      + (b.next_offset ? `\n(more: --offset ${b.next_offset})` : ''));
+    return 0;
+  }
+  if (cmd === 'ack') {
+    if (!sub || (flags.done && flags.restore)) throw new Usage('ack <id> [--done|--restore]');
+    out(flags, await call(cfg, flags, 'POST', `/api/messages/${int(sub, 'id')}/ack`, { state: flags.done ? 'done' : (flags.restore ? 'restore' : 'read') }), (b) => `${b.message.id} ${b.message.status}`);
+    return 0;
+  }
+  if (cmd === 'approval') {
+    if (sub === 'request') {
+      let body;
+      if (flags['json-stdin']) {
+        try { body = JSON.parse(readStdin()); } catch { throw new Usage('stdin is not JSON'); }
+      } else {
+        if (!flags.title) throw new Usage('approval request --title t (--body b | --body-file f) [--attach file]... | --json-stdin');
+        const kind = flags.kind || 'review';
+        body = {
+          subject: flags.title.slice(0, 200), action: flags.action || 'Onayla', scope: flags.scope || flags.source || 'mev',
+          preview_title: flags.title.slice(0, 300), preview_body: flags['body-file'] ? readFileOrStdin(flags['body-file']) : (flags.body || ''),
+          meta: { kind, source: flags.source || 'mev' },
+        };
+        if (flags.ref) body.external_ref = flags.ref;
+        if (flags.task) body.task_id = flags.task;
+      }
+      withAmount(body, flags);
+      if (flags.attach) body.attachments = [...(body.attachments || []), ...(await attachAll(cfg, flags, flags.attach))];
+      const b = await call(cfg, flags, 'POST', '/api/approvals', body);
+      showWarnings(b);
+      out(flags, b, (x) => `${x.approval.id} ${x.approval.content_sha || '-'} ${x.approval.status}${amountText(x.approval)}${(x.approval.attachments || []).length ? ' files=' + x.approval.attachments.length : ''}`);
+      return 0;
+    }
+    if (sub === 'attach') {
+      const files = [...args, ...(flags.attach || [])];
+      if (!files.length) throw new Usage('approval attach <file>... [--poster img] [--role thumbnail]');
+      const ids = await attachAll(cfg, flags, files, { role: flags.role });
+      out(flags, { files: ids }, (x) => x.files.join('\n'));
+      return 0;
+    }
+    if (sub === 'files') {
+      const id = int(args[0], 'id');
+      if (!id) throw new Usage('approval files <id>');
+      out(flags, await call(cfg, flags, 'GET', `/api/approvals/${id}/files`), (x) => x.files.map((f) => `${f.id} ${f.status} ${f.kind} ${f.size} ${f.name}`).join('\n') || '(none)');
+      return 0;
+    }
+    if (sub === 'status') {
+      const b = await call(cfg, flags, 'GET', '/api/approvals' + qs({ ids: flags.ids, external_refs: flags.refs, decided_since: flags.since, mine: flags.mine }));
+      out(flags, b, (x) => x.approvals.map((a) => `${a.id} ${a.status} seq=${a.decision_seq}${amountText(a)}${a.decided_by ? ' by=' + a.decided_by : ''}${a.native_reviewer ? ' native=' + a.native_reviewer : ''} ${a.external_ref || '-'} ${a.subject}`).join('\n') || '(none)');
+      return 0;
+    }
+    throw new Usage('approval request|attach|files|status');
+  }
+  if (cmd === 'approve') {
+    if (sub === 'request') {
+      if (!flags.title) throw new Usage('approve request --title t (--body b | --body-file f)');
+      const kind = flags.kind || 'decision';
+      const source = flags.source || 'mev';
+      const preview = flags['diff-file'] ? readFileOrStdin(flags['diff-file']) : flags['body-file'] ? readFileOrStdin(flags['body-file']) : (flags.body || '');
+      const body = {
+        subject: flags.title.slice(0, 200),
+        action: flags.action || (kind === 'decision' ? 'Onayla = evet, Reddet = hayır' : 'Onayla'),
+        scope: source,
+        preview_title: flags.title.slice(0, 300),
+        preview_body: preview,
+        meta: { kind, source, question: kind === 'decision' ? 'yes_no' : undefined },
+      };
+      if (flags.ref) body.external_ref = flags.ref;
+      if (flags.task) body.task_id = flags.task;
+      withAmount(body, flags);
+      // NOTIF-09: a diff and a test run the approval screen shows (lib/notify/change.js).
+      if (flags['diff-file']) body.meta.preview_kind = 'diff';
+      if (flags['change-url']) body.meta.change = { url: flags['change-url'] };
+      if (flags.tests || flags['tests-url']) {
+        const t = {};
+        for (const part of String(flags.tests || '').split(',').filter(Boolean)) {
+          const m = /^(passed|failed|skipped)=(\d+)$/.exec(part.trim());
+          if (!m) throw new Usage('--tests passed=n,failed=n,skipped=n');
+          t[m[1]] = Number(m[2]);
+        }
+        if (flags['tests-url']) t.url = flags['tests-url'];
+        body.meta.tests = t;
+      }
+      out(flags, await call(cfg, flags, 'POST', '/api/approvals', body), (b) => `${b.approval.id} ${b.approval.content_sha || '-'} ${b.approval.status}${amountText(b.approval)}`);
+      return 0;
+    }
+    if (sub === 'wait') {
+      const id = int(args[0], 'id');
+      if (id === undefined) throw new Usage('approve wait <id> [--timeout s]');
+      const timeout = int(flags.timeout, 'timeout');
+      const until = timeout === undefined ? Infinity : Date.now() + timeout * 1000;
+      const poll = Number(process.env.CREW_POLL_MS) || 30000;
+      // A local marker says someone is waiting, so the coordinator's bridge does not also turn the decision into a task.
+      const dir = path.join(process.env.CREW_CACHE_DIR || path.join(require('node:os').homedir(), '.cache', 'mevvcrew'), 'waiting');
+      const marker = path.join(dir, `${id}.pid`);
+      try { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(marker, String(process.pid)); } catch { /* the bridge then makes a task */ }
+      try {
+        for (;;) {
+          const b = await call(cfg, flags, 'GET', '/api/approvals' + qs({ ids: String(id) }));
+          const a = (b.approvals || []).find((x) => x.id === id);
+          if (!a) { warn('not_found: approval ' + id); return 1; }
+          if (a.status !== 'pending') {
+            out(flags, a, (x) => `${x.id} ${x.status}${x.answer ? ' answer=' + x.answer : ''}${x.decision_note ? ' note: ' + x.decision_note : ''}`);
+            return a.status === 'approved' ? 0 : 1;
+          }
+          if (Date.now() + poll > until) { warn(`crew: approval ${id} still pending`); return 3; }
+          await sleep(poll);
+        }
+      } finally {
+        try { fs.unlinkSync(marker); } catch { /* gone */ }
+      }
+    }
+    throw new Usage('approve request|wait');
+  }
+  if (cmd === 'notify') {
+    if (sub !== 'status') throw new Usage('notify status');
+    out(flags, await call(cfg, flags, 'GET', '/api/notify/status'), (b) => [
+      ...Object.entries(b.channels).map(([k, c]) => `${k.padEnd(9)} ${c.on ? 'on ' : 'off'}${c.missing.length ? '  missing: ' + c.missing.join(', ') : ''}${k === 'slack' ? `  buttons ${c.interactive ? 'on' : 'off'}, bridge ${c.bridge ? 'on' : 'off'}, install ${c.install ? 'on' : 'off'}${c.install_missing && c.install_missing.length ? ' (missing: ' + c.install_missing.join(', ') + ')' : ''}` : ''}`),
+      `push subscriptions: ${Object.entries(b.push_subscriptions).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}`,
+      `links: ${Object.entries(b.links).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}`,
+      `last 24 h: ${b.deliveries_24h.map((d) => `${d.target} ${d.status} ${d.n}`).join(', ') || 'nothing sent'}`,
+      ...b.last.map((d) => `  ${new Date(d.at).toISOString().slice(0, 19)}Z ${d.target} ${d.event} ${d.status}${d.reason ? ' (' + d.reason + ')' : ''}`),
+      // INT-17: one line per integration, each step's state and when Crew last saw it.
+      ...Object.entries(b.setup || {}).map(([k, l]) => `setup ${k.padEnd(8)} ${l.done}/${l.total}  ${l.steps.map((s) => `${s.id} ${s.state}${s.at ? ' ' + new Date(s.at).toISOString().slice(0, 16) + 'Z' : ''}`).join(', ')}`),
+    ].join('\n'));
+    return 0;
+  }
+  if (cmd === 'activity') {
+    const q = { agent: flags.agent, user: flags.user, task: flags.task, types: flags.types, since_hours: int(flags.hours, 'hours'), limit: int(flags.limit, 'limit'), cursor: flags.cursor };
+    out(flags, await call(cfg, flags, 'GET', '/api/activity' + qs(q)), (b) => b.items.map((i) => `${new Date(i.at).toISOString().slice(0, 19)}Z ${i.type} ${i.summary}`).join('\n') || '(none)');
+    return 0;
+  }
+  if (cmd === 'decisions') {
+    const query = [sub, ...args].filter(Boolean).join(' ');
+    out(flags, await call(cfg, flags, 'GET', '/api/decisions' + qs({ query: query || undefined })), (b) =>
+      b.decisions.map((d) => `${d.decided_on} ${d.title}${d.scope ? ' [' + d.scope + ']' : ''}`).join('\n') || '(none)');
+    return 0;
+  }
+  if (cmd === 'lease') {
+    if (sub === 'acquire') {
+      const [machine, resource] = args;
+      if (!machine || !resource || !flags.label) throw new Usage('lease acquire <machine> <resource> --label l');
+      const body = { machine, resource, label: flags.label };
+      if (flags.ttl !== undefined) body.ttl_s = int(flags.ttl, 'ttl');
+      out(flags, await acquire(cfg, flags, body), (b) => `${b.lease.id} ${b.lease.machine}/${b.lease.resource} until ${b.lease.expires_at}`);
+      return 0;
+    }
+    if (sub === 'release') {
+      if (!args[0]) throw new Usage('lease release <id>');
+      out(flags, await call(cfg, flags, 'POST', `/api/leases/${int(args[0], 'id')}/release`, {}), (b) => `released ${b.lease.id}`);
+      return 0;
+    }
+    throw new Usage('lease acquire|release|run');
+  }
+  if (cmd === 'run') {
+    if (sub === 'start') {
+      if (!args[0] || !flags.machine) throw new Usage('run start <name> --machine m');
+      const body = { name: args[0], machine: flags.machine };
+      if (flags.task) body.task_id = flags.task;
+      out(flags, await call(cfg, flags, 'POST', '/api/runs', body), (b) => String(b.run.id));
+      return 0;
+    }
+    if (sub === 'event') {
+      if (!args[0] || !flags.label) throw new Usage('run event <id> --label l [--kind k] [--status s] [--detail d] [--duration-ms n]');
+      const body = { label: flags.label };
+      for (const k of ['kind', 'status', 'detail']) if (flags[k] !== undefined) body[k] = flags[k];
+      if (flags['duration-ms'] !== undefined) body.duration_ms = int(flags['duration-ms'], 'duration-ms');
+      out(flags, await call(cfg, flags, 'POST', `/api/runs/${int(args[0], 'id')}/events`, body), (b) => `${b.event.run_id} +${b.event.offset_ms}ms ${b.event.kind} ${b.event.label}`);
+      return 0;
+    }
+    if (sub === 'replay') {
+      if (!args[0]) throw new Usage('run replay <id>');
+      out(flags, await call(cfg, flags, 'GET', `/api/runs/${int(args[0], 'id')}`), (b) => [`${b.run.id} ${b.run.name} ${b.run.result}`].concat(b.items.map((x) =>
+        `+${Math.round(x.offset_ms / 1000)}s ${x.kind === 'event' ? x.step_kind + ' ' + x.label + (x.status ? ' (' + x.status + ')' : '') : (x.kind === 'activity' ? x.activity.summary : x.kind + (x.result ? ' ' + x.result : ''))}`)).join('\n'));
+      return 0;
+    }
+    if (sub === 'finish') {
+      if (!args[0] || !flags.result) throw new Usage('run finish <id> --result r');
+      const body = { result: flags.result };
+      if (flags['exit-code'] !== undefined) body.exit_code = int(flags['exit-code'], 'exit-code');
+      if (flags.summary !== undefined) body.summary = flags.summary;
+      out(flags, await call(cfg, flags, 'POST', `/api/runs/${int(args[0], 'id')}/finish`, body), (b) => `${b.run.id} ${b.run.result} failures=${b.consecutive_failures}`);
+      return 0;
+    }
+    throw new Usage('run start|event|finish|replay');
+  }
+  if (cmd === 'chat') {
+    const msgLine = (m) => `${m.id} ${m.author.kind === 'agent' ? m.author.name + ' [agent]' : (m.author.username || m.author.kind)}: ${m.deleted ? '(deleted)' : m.body}`;
+    let bodyText;
+    const bodyOf = () => (bodyText === undefined ? (bodyText = flags['body-file'] ? readFileOrStdin(flags['body-file']) : flags.body) : bodyText);
+    if (sub === 'channels') {
+      // One name per channel: the server's handle and label; an older server's project thread
+      // has no name, so its slug stands in.
+      const nameOf = (c) => {
+        if (c.handle) return (c.kind === 'project' || c.kind === 'item') && c.label ? `${c.handle} (${c.label})` : c.handle;
+        if (c.kind === 'dm') return '@' + ((c.peer && (c.peer.username || c.peer.name)) || '?');
+        return '#' + (c.name || c.project || c.id);
+      };
+      out(flags, await call(cfg, flags, 'GET', '/api/chat/channels'), (b) => b.channels.map((c) =>
+        `${c.id} ${nameOf(c)}${c.unread ? ' unread ' + c.unread : ''}${c.mentions ? ' mentions ' + c.mentions : ''}`).join('\n') || '(none)');
+      return 0;
+    }
+    if (sub === 'read') {
+      if (!args[0]) throw new Usage('chat read <channel id> [--since n]');
+      out(flags, await call(cfg, flags, 'GET', `/api/chat/channels/${int(args[0], 'id')}/messages` + qs({ since_id: int(flags.since, 'since') })), (b) =>
+        b.messages.map(msgLine).join('\n') || '(no messages)');
+      return 0;
+    }
+    if (sub === 'post') {
+      if (!args[0] || !bodyOf()) throw new Usage('chat post <channel id> --body b');
+      out(flags, await call(cfg, flags, 'POST', `/api/chat/channels/${int(args[0], 'id')}/messages`, { body: bodyOf() }), (b) => `posted ${b.message.id}`);
+      return 0;
+    }
+    if (sub === 'dm') {
+      if (!args[0] || !bodyOf()) throw new Usage('chat dm <to> --body b');
+      out(flags, await call(cfg, flags, 'POST', '/api/chat/dm', { to: args[0], body: bodyOf() }), (b) => `posted ${b.message.id} in ${b.channel_id}`);
+      return 0;
+    }
+    if (sub === 'wait') {
+      const timeout = int(flags.timeout, 'timeout');
+      const b = await call(cfg, flags, 'GET', '/api/chat/wait' + qs({ since_id: int(flags.since, 'since'), channel_ids: flags.channels, timeout_s: timeout }),
+        null, { timeoutMs: ((timeout || 20) + 15) * 1000 });
+      out(flags, b, (x) => (x.messages.length ? x.messages.map(msgLine).join('\n') : '(timed out)') + `\nnext_since_id ${x.next_since_id}`);
+      return 0;
+    }
+    throw new Usage('chat channels|read|post|dm|wait');
+  }
+  if (cmd === 'youtube') {
+    // The "Yayına al" approval's fields: a Short, a scheduled time, its title, a thumbnail and more files.
+    const publishFields = async (body) => {
+      if (flags.short) body.short = true;
+      if (flags['publish-at']) body.publish_at = flags['publish-at'];
+      if (flags.title) body.title = flags.title.slice(0, 100);
+      const ids = [];
+      if (flags.thumbnail) ids.push(...(await attachAll(cfg, flags, [flags.thumbnail], { role: 'thumbnail' })));
+      if (flags.attach) ids.push(...(await attachAll(cfg, flags, flags.attach)));
+      if (ids.length) body.attachments = ids;
+    };
+    // Bağlantılar (spec 5.23): a short-lived access token for an approved upload. It goes only to a pipe (the
+    // uploader reads it from stdin), never to a terminal, an argument or a file.
+    if (sub === 'list') {
+      out(flags, await call(cfg, flags, 'GET', '/api/connections'), (b) => b.connections.map((c) => `${c.id} ${c.status} ${c.account_id || '-'} ${c.account_title || ''}`.trimEnd()).join('\n')
+        || (b.setup_required ? '(setup required on the server)' : '(none)'));
+      return 0;
+    }
+    if (sub === 'token') {
+      const approval = int(flags.approval, 'approval');
+      if (!approval) throw new Usage('youtube token --approval <id> [--connection <id>]');
+      let connection = int(flags.connection, 'connection');
+      if (!connection) {
+        const a = await call(cfg, flags, 'GET', '/api/approvals' + qs({ ids: approval }));
+        const meta = ((a.approvals || [])[0] || {}).meta || {};
+        connection = Number(meta.connection_id) || 0;
+        if (!connection) throw new Usage('the approval names no connection: pass --connection <id>');
+      }
+      const b = await call(cfg, flags, 'POST', `/api/connections/${connection}/access-token`, { approval_id: approval });
+      if (b.deferred) {
+        warn(`crew: deferred (${b.reason}) until ${b.retry_at}`);
+        if (!process.stdout.isTTY) say(JSON.stringify({ deferred: true, retry_at: b.retry_at, reason: b.reason }));
+        return 3;
+      }
+      if (process.stdout.isTTY) { warn(`crew: token ready, expires ${b.expires_at}. It is never printed to a terminal: pipe stdout into the uploader.`); return 0; }
+      say(JSON.stringify({ access_token: b.access_token, token_type: b.token_type, expires_at: b.expires_at, channel_id: b.channel_id }));
+      return 0;
+    }
+    if (sub === 'report') {
+      const approval = int(flags.approval, 'approval');
+      if (!approval || (!flags.video && !flags.error)) throw new Usage('youtube report --approval <id> (--video <id> --calls m=n,… | --error uploadLimitExceeded [--retry-at iso] [--connection <id>])');
+      const body = { approval_id: approval };
+      if (flags.video) body.video_id = flags.video;
+      if (flags.error) body.error = flags.error;
+      // The uploader's own next try, and the channel for an approval Crew gave no token for (mevv-studio's client).
+      if (flags['retry-at']) body.retry_at = String(flags['retry-at']);
+      const rc = int(flags.connection, 'connection');
+      if (rc) body.connection_id = rc;
+      if (flags.calls) {
+        body.calls = String(flags.calls).split(',').filter(Boolean).map((part) => {
+          const [method, n] = part.split('=');
+          if (!method || (n !== undefined && !/^\d+$/.test(n))) throw new Usage('--calls videos.insert=1,captions.insert=2');
+          return { method: method.trim(), count: n === undefined ? 1 : Number(n) };
+        });
+      }
+      await publishFields(body);
+      out(flags, await call(cfg, flags, 'POST', '/api/connections/report-upload', body), (x) => (x.failed ? 'failed' : x.deferred ? `deferred (${x.reason}) until ${x.retry_at}`
+        : `ok ${x.video_id}${x.task_id ? ' task ' + x.task_id : ''}${x.publish_approval_id ? ' publish approval ' + x.publish_approval_id : ''}`));
+      return 0;
+    }
+    if (sub === 'uploaded') {
+      const approval = int(flags.approval, 'approval');
+      if (!approval || !flags.video) throw new Usage('youtube uploaded --approval <id> --video <id> [--connection <id>] [--short] [--publish-at iso] [--title t] [--thumbnail img]');
+      const body = { approval_id: approval, video_id: flags.video };
+      const c = int(flags.connection, 'connection');
+      if (c) body.connection_id = c;
+      await publishFields(body);
+      const b = await call(cfg, flags, 'POST', '/api/connections/youtube-uploaded', body);
+      showWarnings(b);
+      out(flags, b, (x) => `publish approval ${x.approval.id} ${x.approval.status}`);
+      return 0;
+    }
+    throw new Usage('youtube list|token|report|uploaded');
+  }
+  if (cmd === 'x') {
+    // X channel (spec 5.10, many accounts): one post goes to one named account.
+    const plan = (p) => (p.plan.mode === 'article' ? `article ${p.plan.chars} chars` : p.plan.mode === 'single' ? `single ${p.plan.chars} chars` : `thread ${p.plan.parts} posts`);
+    if (sub === 'accounts') {
+      out(flags, await call(cfg, flags, 'GET', '/api/x/accounts'), (b) => b.accounts.map((a) => `${a.id} ${a.status} ${a.handle || '-'} ${a.tier || 'unread'} ${a.post_limit}`).join('\n') || '(none)');
+      return 0;
+    }
+    if (sub === 'post') {
+      if (!flags.title || (!flags.body && !flags['body-file'])) throw new Usage('x post --title t (--body b | --body-file f) [--account id] [--kind tweet|thread|article] [--ref r]');
+      const body = { title: flags.title.slice(0, 300), body: flags['body-file'] ? readFileOrStdin(flags['body-file']) : flags.body };
+      const account = int(flags.account, 'account');
+      if (account) body.account_id = account;
+      if (flags.kind) body.kind = flags.kind;
+      if (flags.ref) body.external_ref = flags.ref;
+      out(flags, await call(cfg, flags, 'POST', '/api/x/posts', body), (b) => `post ${b.post.id} ${b.post.status} account ${b.post.account_id || '-'} ${plan(b.post)}${b.post.approval_id ? ' approval ' + b.post.approval_id : ''}`);
+      return 0;
+    }
+    if (sub === 'status') {
+      out(flags, await call(cfg, flags, 'GET', '/api/x/posts' + qs({ ids: flags.ids, refs: flags.refs, status: flags.status })),
+        (b) => b.posts.map((p) => `${p.id} ${p.status} account ${p.account_id || '-'} ${plan(p)}${p.posted_ids.length ? ' ' + p.posted_ids.join(',') : ''}`).join('\n') || '(none)');
+      return 0;
+    }
+    throw new Usage('x accounts|post|status');
+  }
+  throw new Usage(`unknown command ${cmd}`);
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).then(
+    (code) => { process.exitCode = code; },
+    (err) => {
+      if (err instanceof Exit) { process.exitCode = err.code; return; }
+      if (err instanceof Usage) { warn('crew: ' + err.message); warn(USAGE); process.exitCode = 2; return; }
+      if (err instanceof UnreachableError) { warn('crew: ' + err.message); process.exitCode = 2; return; }
+      warn('crew: ' + (err && err.code ? err.code : 'error'));
+      process.exitCode = 2;
+    });
+}
+
+module.exports = { permissionAsk, permissionAnswer, hookCommand, mask };

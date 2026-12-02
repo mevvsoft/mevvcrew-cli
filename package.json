@@ -1,0 +1,60 @@
+{
+  "name": "mevvcrew",
+  "version": "0.1.58",
+  "description": "Local-first CLI, MCP bridge & privacy daemon for controlling 17+ AI coding agents from web, iOS, and Apple Watch — zero cloud microVMs.",
+  "license": "MIT",
+  "author": "Mevvsoft / Mev E-Ticaret Limited Şirketi <iletisim@mevvsoft.com>",
+  "homepage": "https://crew.mevvsoft.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mevvsoft/mevvcrew-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mevvsoft/mevvcrew-cli/issues",
+    "email": "iletisim@mevvsoft.com"
+  },
+  "keywords": [
+    "mevvcrew",
+    "ai-agents",
+    "coding-agents",
+    "cli",
+    "mcp",
+    "acp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "gemini-cli",
+    "windsurf",
+    "zed",
+    "opencode",
+    "aider",
+    "local-first",
+    "privacy",
+    "approvals"
+  ],
+  "bin": {
+    "crew": "cli.cjs",
+    "mevvcrew": "cli.cjs"
+  },
+  "files": [
+    "cli.cjs",
+    "lib/",
+    "adapters/",
+    "vendor/",
+    "macos/",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.cjs",
+    "test:integration": "node --test --test-concurrency=1 ../../test/crew-cli.test.cjs",
+    "prepack": "node lib/vendor.cjs"
+  }
+}
