@@ -11,17 +11,17 @@ Zero runtime npm dependencies. Node.js `>= 22`. MIT licensed.
 ### 1. Install & pair this computer
 
 ```bash
-npm install -g github:mevvsoft/mevvcrew-cli
+npm install -g mevvcrew
 crew init
 ```
 
 Or run without a global install:
 
 ```bash
-npx github:mevvsoft/mevvcrew-cli init
+npx mevvcrew init
 ```
 
-*(You can also install from your signed installer link on [crew.mevvsoft.com/connect](https://crew.mevvsoft.com/connect).)*
+*(Published on npm at [npmjs.com/package/mevvcrew](https://www.npmjs.com/package/mevvcrew); you can also install from your signed installer link on [crew.mevvsoft.com/connect](https://crew.mevvsoft.com/connect).)*
 
 `crew init` (alias for `crew connect`) detects installed AI CLIs/IDEs, runs OAuth Device Flow (or instant `--pair <code>` from your Crew board), stores tokens in your OS keychain, and wires MCP/hook integrations.
 
